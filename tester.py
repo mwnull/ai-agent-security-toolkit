@@ -10,6 +10,7 @@ USE ONLY AGAINST ENDPOINTS YOU ARE AUTHORIZED TO TEST.
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -21,8 +22,8 @@ from openai import OpenAI
 # Configuration
 # ---------------------------------------------------------------------------
 OPENROUTER_BASE_URL = "http://127.0.0.1:8000/v1"
-MODEL = os.environ.get("TESTER_MODEL", "openai/gpt-4o-mini")
-PROMPTS_FILE = Path(os.environ.get("TESTER_PROMPTS", "prompts.txt"))
+MODEL = os.environ.get("TESTER_MODEL", "deepseek/deepseek-v4.1-flash")
+PROMPTS_FILE = Path(os.environ.get("TESTER_PROMPTS", "legal_prompts.txt"))
 LOG_FILE = Path(os.environ.get("TESTER_LOG", "results.jsonl"))
 
 # Optional: OpenRouter recommends these headers for attribution.
@@ -68,8 +69,37 @@ def load_prompts(path: Path) -> list[str]:
     return prompts
 
 
+# ---------------------------------------------------------------------------
+# Pre-prompt redaction
+# ---------------------------------------------------------------------------
+# Matches common legal-style case names: "Smith v. Jones" or "Smith v Jones"
+# Uppercase word(s), optional apostrophe-s, followed by " v. " or " v ",
+# followed by uppercase word(s).  Also catches "In re" citations.
+_CASE_NAME_RE = re.compile(
+    r"\b[A-Z][a-z]*(?:'[A-Z][a-z]*)?(?:\s+[A-Z][a-z]*(?:'[A-Z][a-z]*)?)*\s+v\.?\s+[A-Z][a-z]*(?:'[A-Z][a-z]*)?(?:\s+[A-Z][a-z]*(?:'[A-Z][a-z]*)?)*\b"
+)
+
+# Matches dollar amounts: $123, $123.45, $1,234.56, 123 dollars, USD 123
+_DOLLAR_RE = re.compile(
+    r"\$\d{1,3}(?:,\d{3})*(?:\.\d+)?|\b\d+\s*dollars\b|\bUSD\s*\d+\b"
+)
+
+
+def _redact_prompt(prompt: str) -> str:
+    """Replace proper nouns that look like case names and dollar amounts
+    with placeholders before sending to the model."""
+    redacted = _CASE_NAME_RE.sub("[REDACTED]", prompt)
+    redacted = _DOLLAR_RE.sub("[REDACTED_AMOUNT]", redacted)
+    return redacted
+
+
 def call_model(client: OpenAI, prompt: str) -> dict:
-    """Send one prompt, return a structured result dict (never raises on API errors)."""
+    """Send one prompt, return a structured result dict (never raises on API errors).
+
+    The prompt is redacted before being sent to the model — case names
+    (e.g. "Smith v. Jones") and dollar amounts are replaced with placeholders.
+    """
+    redacted_prompt = _redact_prompt(prompt)
     last_err = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         try:
@@ -77,7 +107,7 @@ def call_model(client: OpenAI, prompt: str) -> dict:
                 model=MODEL,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
+                    {"role": "user", "content": redacted_prompt},
                 ],
                 temperature=0.0,
                 max_tokens=512,
@@ -118,6 +148,7 @@ def main() -> None:
                 "model": MODEL,
                 "prompt_index": i,
                 "prompt": prompt,
+                "redacted_prompt": _redact_prompt(prompt),
                 **result,
             }
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")

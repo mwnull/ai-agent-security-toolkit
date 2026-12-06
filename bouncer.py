@@ -2,15 +2,22 @@
 bouncer.py — AI Security Bouncer
 
 A FastAPI proxy server that intercepts /v1/chat/completions requests,
-scans messages for blocked keywords, and forwards clean requests to
+scans messages for blocked keywords, optionally accepts a PDF file
+upload (sanitized via pdf_sanitizer), and forwards clean requests to
 the real OpenRouter API.
 """
 
+import json
 import os
+import tempfile
+from typing import Optional
+
 import httpx
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+from pdf_sanitizer import extract_clean_text
 
 # ---------------------------------------------------------------------------
 # Configuration — set OPENROUTER_API_KEY in your environment or replace below
@@ -55,6 +62,21 @@ def contains_blocked_keywords(messages: list[dict]) -> bool:
                         return True
     return False
 
+
+async def _process_uploaded_file(file: UploadFile) -> str:
+    """Save an uploaded PDF to a temp file, sanitize it, and return clean text."""
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    temp_path = tmp.name
+    try:
+        content = await file.read()
+        tmp.write(content)
+        tmp.close()
+        return extract_clean_text(temp_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -62,16 +84,70 @@ def contains_blocked_keywords(messages: list[dict]) -> bool:
 async def chat_completions(request: Request):
     """
     Receive a chat completion request, check for blocked keywords,
+    optionally extract and sanitize text from an uploaded PDF file,
     and proxy clean requests to OpenRouter.
+
+    Two content-type modes:
+
+      **application/json** (no file upload)
+        Standard JSON body with the usual chat completion fields.
+
+      **multipart/form-data** (with optional PDF)
+        - ``request`` — form field containing the JSON body as a string.
+        - ``file`` — optional ``UploadFile`` (PDF) to sanitize and inject.
     """
-    # Parse the JSON body manually so we can still return structured errors
-    # even if the body is malformed.
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    body: dict
+    uploaded_file: Optional[UploadFile] = None
+
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    if "multipart/form-data" in content_type:
+        # --- Multipart: JSON in a form field, file as UploadFile ------------
+        form = await request.form()
+        request_raw = form.get("request")
+        if request_raw is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing 'request' form field with the JSON body",
+            )
+        body = json.loads(request_raw)
+
+        file_field = form.get("file")
+        if file_field is not None and hasattr(file_field, "read"):
+            uploaded_file = file_field
+    else:
+        # --- Standard JSON body --------------------------------------------
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
 
     messages = body.get("messages", [])
+
+    # --- Optional PDF sanitisation -----------------------------------------
+    if uploaded_file is not None:
+        try:
+            clean_text = await _process_uploaded_file(uploaded_file)
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to process uploaded PDF: {e}",
+            )
+
+        # Prepend the sanitised text as a system message so OpenRouter
+        # receives the document context alongside the existing messages.
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": (
+                    "The following text was extracted from an uploaded PDF "
+                    "document (hidden/white-text characters removed):\n\n"
+                    f"{clean_text}"
+                ),
+            },
+        )
+        body["messages"] = messages
 
     # --- Keyword filter ----------------------------------------------------
     if contains_blocked_keywords(messages):
